@@ -1,5 +1,3 @@
-from uuid import uuid4
-
 from app.core.entities.outbox import OutboxEvent
 from app.core.entities.payment import NewPayment, PaymentAcceptance
 from app.core.exceptions import IdempotencyConflict
@@ -24,11 +22,7 @@ class CreatePayment:
             raise IdempotencyConflict
         if registration.created:
             await self.outbox.add_event(
-                OutboxEvent(
-                    event_id=uuid4(),
-                    event_type="payments.new",
-                    payment_id=registration.acceptance.payment_id,
-                )
+                OutboxEvent.payment_created(registration.acceptance.payment_id)
             )
 
         return registration.acceptance

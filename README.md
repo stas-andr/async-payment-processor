@@ -16,6 +16,19 @@ alembic upgrade head
 uvicorn app.external.api:create_app --factory
 ```
 
+## Запустить Outbox Publisher
+
+Запустите RabbitMQ. В отдельном терминале активируйте окружение и укажите ту же базу, что у API.
+
+```sh
+source .venv/bin/activate
+export DATABASE_URL=postgresql+asyncpg://localhost/payments
+export RABBITMQ_URL=amqp://guest:guest@localhost:5672/
+python -m app.external.outbox_publisher
+```
+
+Publisher отправляет события в очередь `payments.new` и отмечает их в базе после подтверждения RabbitMQ. При сбое он повторяет попытку. Если процесс остановится между подтверждением и коммитом, одно событие может прийти дважды с тем же `event_id`.
+
 ## Создать платёж
 
 Укажите положительную сумму с точностью до двух знаков после запятой. Доступные валюты — RUB, USD и EUR.

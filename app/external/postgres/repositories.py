@@ -1,9 +1,10 @@
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.entities.event_type import EventType
 from app.core.entities.outbox import OutboxEvent
 from app.core.entities.payment import (
     Currency,
@@ -84,7 +85,31 @@ class PostgresOutboxRepository:
         self.session.add(
             OutboxRow(
                 event_id=event.event_id,
-                event_type=event.event_type,
+                event_type=event.event_type.value,
                 payment_id=event.payment_id,
             )
+        )
+
+    async def claim_next(self) -> OutboxEvent | None:
+        event = await self.session.scalar(
+            select(OutboxRow)
+            .where(
+                OutboxRow.published_at.is_(None),
+                OutboxRow.available_at <= func.now(),
+            )
+            .order_by(OutboxRow.available_at, OutboxRow.event_id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if event is None:
+            return None
+        return OutboxEvent(
+            event.event_id, EventType(event.event_type), event.payment_id
+        )
+
+    async def mark_published(self, event_id: UUID) -> None:
+        await self.session.execute(
+            update(OutboxRow)
+            .where(OutboxRow.event_id == event_id)
+            .values(published_at=func.now())
         )
