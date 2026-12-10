@@ -1,0 +1,81 @@
+x-app: &app
+  image: ${COMPOSE_PROJECT_NAME}-app:local
+  pull_policy: never
+
+x-database: &database
+  DATABASE_URL: postgresql+asyncpg://payments:${POSTGRES_PASSWORD:-local-postgres}@postgres:5432/payments
+
+x-worker: &worker
+  <<: *app
+  environment:
+    <<: *database
+    RABBITMQ_URL: amqp://payments:${RABBITMQ_PASSWORD:-local-rabbitmq}@rabbitmq:5672/
+  depends_on:
+    migrations:
+      condition: service_completed_successfully
+    rabbitmq:
+      condition: service_healthy
+  stop_grace_period: 35s
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: payments
+      POSTGRES_DB: payments
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-postgres}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "payments", "-d", "payments"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: payments
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-local-rabbitmq}
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2"
+    volumes:
+      - rabbitdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  migrations:
+    <<: *app
+    build: .
+    environment: *database
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    environment:
+      <<: *database
+      API_KEY: ${API_KEY:-local-development-key}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrations:
+        condition: service_completed_successfully
+
+  outbox-publisher:
+    <<: *worker
+    command: ["python", "-m", "app.external.outbox_publisher"]
+
+  consumer:
+    <<: *worker
+    command: ["python", "-m", "app.external.consumer"]
+
+volumes:
+  pgdata:
+  rabbitdata:
