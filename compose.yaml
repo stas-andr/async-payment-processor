@@ -20,6 +20,8 @@ x-worker: &worker
 services:
   postgres:
     image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: payments
       POSTGRES_DB: payments
