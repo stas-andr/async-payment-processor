@@ -14,6 +14,8 @@ docker compose up --build
 
 Примеры запросов ниже используют настройки для локального запуска. Чтобы изменить порт API или ключ доступа, скопируйте `.env.example` в `.env` и задайте `API_PORT` и `API_KEY`. Пароли PostgreSQL и RabbitMQ задайте перед первым запуском, используя символы, безопасные для URL.
 
+Если порт PostgreSQL занят, задайте в `.env` другой порт, например `POSTGRES_PORT=5433`.
+
 Команда `docker compose down` остановит сервисы. База и очереди сохранятся в томах Docker.
 
 ## Запуск без Docker
@@ -54,7 +56,9 @@ python -m app.external.consumer
 
 Consumer получает сообщение из `payments.new` и эмулирует обработку за 2–5 секунд. После записи результата Consumer отправляет POST на `webhook_url` с полями `event_id`, `payment_id`, `status` и `processed_at`. Получатель может использовать `event_id` для обработки дубликатов. Успех — любой ответ 2xx. Адрес должен быть публичным, переходы по редиректам отключены.
 
-При ошибке Consumer повторяет отправку через 1 и 2 секунды. После третьей ошибки он публикует сообщение в `payments.new.dlq` и ждёт подтверждения RabbitMQ. При повторной доставке исходного сообщения счётчик попыток начинается заново. Результат платежа доступен через GET.
+При ошибке обработки сообщения Consumer делает до трёх попыток с паузами 1 и 2 секунды. Для webhook действует отдельный лимит в три попытки с такими же паузами. Если webhook исчерпал попытки, Consumer сразу отправляет сообщение в `payments.new.dlq`. Статус `failed` — итог платежа, который тоже отправляется клиенту.
+
+После исчерпания попыток обработки сообщение также попадает в `payments.new.dlq`. Consumer подтверждает исходное сообщение после успешного webhook или подтверждения публикации в DLQ. Если процесс упал до подтверждения, при повторной доставке счётчики начинаются заново. Сохранённый результат платежа доступен через GET.
 
 ## Создать платёж
 
@@ -81,15 +85,48 @@ curl -i 'http://127.0.0.1:8000/api/v1/payments/<payment_id>' \
 
 API вернёт `200` с данными платежа или `404`, если платёж не найден.
 
-## Тесты
+## Локальные проверки
 
-Создайте отдельную базу `payments_test` и выполните команды в активированном окружении.
+### Python через pyenv
+
+Из корня проекта выполните один раз с установленным [pyenv](https://github.com/pyenv/pyenv#installation):
 
 ```sh
-export DATABASE_URL=postgresql+asyncpg://localhost/payments_test
-export API_KEY=local-development-key
+pyenv install -s 3.15.2
+PYENV_VERSION=3.15.2 pyenv exec python -m venv .venv-315
+source .venv-315/bin/activate
 python -m pip install -e '.[test]'
+```
+
+В новом терминале достаточно выполнить `source .venv-315/bin/activate`.
+
+### Линтер и форматирование
+
+```sh
+ruff check .
+ruff format --check .
+```
+
+Обе команды только проверяют код. Чтобы применить автоматические исправления, выполните `ruff check --fix .`, затем `ruff format .`.
+
+### Тесты
+
+Запустите PostgreSQL через Compose. Следующая команда создаст `payments_test`, только если этой базы ещё нет. Блок можно запускать повторно.
+
+```sh
+docker compose up -d --wait postgres
+docker compose exec -T postgres psql -U payments -d payments -v ON_ERROR_STOP=1 <<'SQL'
+SELECT 'CREATE DATABASE payments_test'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'payments_test')
+\gexec
+SQL
+```
+
+В активированном окружении выполните команды ниже. Если меняли пароль или порт в `.env`, подставьте их в адрес базы.
+
+```sh
+export DATABASE_URL=postgresql+asyncpg://payments:local-postgres@127.0.0.1:5432/payments_test
+export API_KEY=local-development-key
 alembic upgrade head
 python -m unittest discover -s tests -v
-ruff check .
 ```
