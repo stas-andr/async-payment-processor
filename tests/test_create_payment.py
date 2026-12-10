@@ -1,16 +1,24 @@
 import asyncio
 import os
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 from uuid import UUID, uuid4
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.entities.payment import PaymentStatus
+from app.core.exceptions import WebhookDeliveryError
+from app.core.interfaces.payment_gateway import PaymentGateway
+from app.core.interfaces.webhook_sender import WebhookSender
+from app.core.use_cases.process_payment import ProcessPayment
 from app.external.api import create_app
 from app.external.postgres.models import OutboxRow, PaymentRow
-from app.external.postgres.repositories import PostgresOutboxRepository
+from app.external.postgres.repositories import (
+    PostgresOutboxRepository,
+    PostgresPaymentProcessingRepository,
+)
 
 BODY = {
     "amount": "10.00",
@@ -127,3 +135,39 @@ class CreatePaymentTest(IsolatedAsyncioTestCase):
             path, headers={"X-API-Key": os.environ["API_KEY"]}
         )
         self.assertEqual(response.status_code, 404)
+
+    async def test_redelivered_payment_uses_stored_result(self) -> None:
+        for status in (PaymentStatus.SUCCEEDED, PaymentStatus.FAILED):
+            headers = {**self.headers, "Idempotency-Key": str(uuid4())}
+            created = await self.client.post(
+                "/api/v1/payments", json=BODY, headers=headers
+            )
+            payment_id = UUID(created.json()["payment_id"])
+            repo = PostgresPaymentProcessingRepository(async_sessionmaker(self.engine))
+            gateway = create_autospec(PaymentGateway, instance=True)
+            gateway.process.return_value = status
+            sender = create_autospec(WebhookSender, instance=True)
+            use_case = ProcessPayment(repo, gateway, sender)
+            event_id = uuid4()
+
+            sender.send.side_effect = WebhookDeliveryError("HTTP 503")
+            with self.assertRaises(WebhookDeliveryError):
+                await use_case.execute(payment_id, event_id)
+            sender.send.assert_awaited_once()
+            result = await repo.get_by_id(payment_id)
+            sender.send.side_effect = None
+            replay = await use_case.execute(payment_id, event_id)
+
+            self.assertEqual(result.status, status)
+            self.assertIsNotNone(result.processed_at)
+            self.assertEqual(result, replay)
+            gateway.process.assert_awaited_once()
+            sender.send.assert_awaited_with(event_id, result)
+            competing = (
+                PaymentStatus.FAILED
+                if status == PaymentStatus.SUCCEEDED
+                else PaymentStatus.SUCCEEDED
+            )
+            self.assertEqual(
+                await repo.finish_if_pending(payment_id, competing), result
+            )

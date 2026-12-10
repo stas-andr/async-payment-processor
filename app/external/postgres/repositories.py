@@ -2,7 +2,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.entities.event_type import EventType
 from app.core.entities.outbox import OutboxEvent
@@ -13,6 +13,7 @@ from app.core.entities.payment import (
     PaymentDetails,
     PaymentStatus,
 )
+from app.core.exceptions import PaymentNotFound
 from app.core.interfaces.payment_repository import PaymentRegistration
 from app.external.postgres.models import OutboxRow, PaymentRow
 
@@ -113,3 +114,29 @@ class PostgresOutboxRepository:
             .where(OutboxRow.event_id == event_id)
             .values(published_at=func.now())
         )
+
+
+class PostgresPaymentProcessingRepository:
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self.sessions = sessions
+
+    async def get_by_id(self, payment_id: UUID) -> PaymentDetails | None:
+        async with self.sessions() as session:
+            return await PostgresPaymentRepository(session).get_by_id(payment_id)
+
+    async def finish_if_pending(
+        self, payment_id: UUID, status: PaymentStatus
+    ) -> PaymentDetails:
+        async with self.sessions.begin() as session:
+            await session.execute(
+                update(PaymentRow)
+                .where(
+                    PaymentRow.id == payment_id,
+                    PaymentRow.status == PaymentStatus.PENDING,
+                )
+                .values(status=status, processed_at=func.now())
+            )
+            payment = await PostgresPaymentRepository(session).get_by_id(payment_id)
+            if payment is None:
+                raise PaymentNotFound(payment_id)
+            return payment

@@ -4,3 +4,7 @@ class IdempotencyConflict(Exception):
 
 class PaymentNotFound(Exception):
     pass
+
+
+class WebhookDeliveryError(Exception):
+    pass
